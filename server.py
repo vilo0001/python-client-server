@@ -3,45 +3,47 @@ import threading
 import sqlite3
 import os
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
-from dotenv import load_dotenv
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
 
-# Get shared key from .env
-load_dotenv()
-keyword = os.environ["SHARED_KEY"]
-chat_salt = os.environ["CHAT_SALT"].encode()
-shared_kdf = Argon2id(
-    salt=chat_salt,
-    length=32,
-    iterations=3,
-    lanes=4,
-    memory_cost=64 * 1024,
-    ad=None,
-    secret=None,
-)
-vigenere_key = list(shared_kdf.derive(keyword.encode()))  # 32 numbers (0-255)
+def send_encrypted(sock, aesgcm, text):
+    sock.sendall(aes_encrypt(aesgcm, text) + b"\n")
 
-def vigenere(data, mode):
-    output = bytearray()
-    for i, b in enumerate(data):
-        shift = vigenere_key[i % len(vigenere_key)]
-        if mode == "encrypt":
-            output.append((b + shift) % 256)
-        elif mode == "decrypt":
-            output.append((b - shift) % 256)
-    return bytes(output)
+def aes_encrypt(aesgcm, text):
+    nonce = os.urandom(12)
+    return (nonce + aesgcm.encrypt(nonce, text.encode(), None)).hex().encode()
 
-def encrypt(text):
-    return vigenere(text.encode(), "encrypt").hex().encode()
-
-def decrypt(line):
-    return vigenere(bytes.fromhex(line.decode()), "decrypt").decode()
-
-def send_encrypted(sock, text):
-    sock.sendall(encrypt(text) + b"\n")
+def aes_decrypt(aesgcm, line):
+    data = bytes.fromhex(line.decode())
+    return aesgcm.decrypt(data[:12], data[12:], None).decode()
 
 # Variables for holding information about connections
 connections = []
 total_connections = 0
+
+# AES keys received over UDP, keyed by the client's (ip, port).
+# The client binds its UDP socket to the same port as its TCP socket,
+# so this address matches the one accept() returns.
+session_keys = {}
+session_keys_cond = threading.Condition()
+
+def udp_key_listener(udp_sock):
+    while True:
+        try:
+            data, addr = udp_sock.recvfrom(1024)
+        except OSError:
+            continue
+        if len(data) != 32:  # AES-256 key
+            continue
+        with session_keys_cond:
+            session_keys[addr] = data
+            session_keys_cond.notify_all()
+
+def wait_for_key(address, timeout=5):
+    with session_keys_cond:
+        if not session_keys_cond.wait_for(lambda: address in session_keys, timeout):
+            return None
+        return session_keys.pop(address)
 
 # Create database
 conn = sqlite3.connect('users.db', check_same_thread=False)
@@ -51,13 +53,14 @@ conn.commit()
 
 # Client class, new instance created for each connected client
 class Client(threading.Thread):
-    def __init__(self, socket, address, id, name, signal):
+    def __init__(self, socket, address, id, name, signal, aesgcm):
         threading.Thread.__init__(self)
         self.socket = socket
         self.address = address
         self.id = id
         self.name = name
         self.signal = signal
+        self.aesgcm = aesgcm  # this client's own AES-GCM session key
     
     def __str__(self):
         return str(self.id) + " " + str(self.address)
@@ -79,14 +82,22 @@ class Client(threading.Thread):
             while b"\n" in buffer:
                 line, buffer = buffer.split(b"\n", 1)
                 try:
-                    message = decrypt(line)
+                    # Decrypt with the sender's key
+                    message = aes_decrypt(self.aesgcm, line)
+                except InvalidTag:
+                    # GCM tag check failed: the ciphertext was modified or the wrong key was used
+                    print(f"Rejected tampered message from {self.name} ({self.address})")
+                    continue
                 except ValueError:
+                    # Not valid hex / too short / not valid UTF-8
+                    print(f"Rejected malformed message from {self.name} ({self.address})")
                     continue
                 print("ID " + str(self.id) + " (" + str(self.name) + "): " + message)
                 for client in connections:
                     if client.id != self.id:
                         try:
-                            send_encrypted(client.socket, f"{self.name}: {message}")
+                            # Re-encrypt with each recipient's own key
+                            send_encrypted(client.socket, client.aesgcm, f"{self.name}: {message}")
                         except:
                             pass
 
@@ -141,6 +152,17 @@ def loginUser(username, password):
 def handle_client_connection(sock, address):
     global total_connections
     try:
+        # One-time key exchange: wait for this client's key over UDP,
+        # then confirm with "KEY_OK" encrypted under that key.
+        key = wait_for_key(address)
+        if key is None:
+            print(f"No key received over UDP from {address}, closing connection")
+            sock.close()
+            return
+        aesgcm = AESGCM(key)
+        sock.sendall(aes_encrypt(aesgcm, "KEY_OK") + b"\n")
+        print(f"Key exchange with {address} successful")
+
         data_buffer = b""
         lines = []
         while len(lines) < 3:
@@ -151,7 +173,7 @@ def handle_client_connection(sock, address):
             data_buffer += chunk
             while b"\n" in data_buffer and len(lines) < 3:
                 line, data_buffer = data_buffer.split(b"\n", 1)
-                lines.append(decrypt(line).strip())
+                lines.append(aes_decrypt(aesgcm, line).strip())
 
         option, username, password = lines[0], lines[1], lines[2]
 
@@ -162,7 +184,7 @@ def handle_client_connection(sock, address):
         else:
             success, msg = False, "Invalid option."
 
-        send_encrypted(sock, msg)
+        send_encrypted(sock, aesgcm, msg)
 
         if not success:
             sock.close()
@@ -170,7 +192,7 @@ def handle_client_connection(sock, address):
 
         client_id = total_connections
         total_connections += 1
-        new_client = Client(sock, address, client_id, username, True)
+        new_client = Client(sock, address, client_id, username, True, aesgcm)
         connections.append(new_client)
         new_client.start()
         print(f"New connection: {username} at ID {client_id} ({address})")
@@ -191,6 +213,11 @@ def main():
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind((host, port))
     sock.listen(5)
+
+    # UDP socket on the same port number, used only for the key exchange
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.bind((host, port))
+    threading.Thread(target=udp_key_listener, args=(udp_sock,), daemon=True).start()
 
     newConnectionsThread = threading.Thread(target=newConnections, args=(sock,), daemon=True)
     newConnectionsThread.start()

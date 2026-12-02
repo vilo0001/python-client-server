@@ -4,45 +4,23 @@ from getpass import getpass
 from pick import pick
 import socket
 import threading
-from dotenv import load_dotenv
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
 
-load_dotenv()
-keyword = os.environ["SHARED_KEY"]
-chat_salt = os.environ["CHAT_SALT"].encode()
-shared_kdf = Argon2id(
-    salt=chat_salt,
-    length=32,
-    iterations=3,
-    lanes=4,
-    memory_cost=64 * 1024,
-    ad=None,
-    secret=None,
-)
-# Derived KDF key made with the shared chat_salt for vigenere encryption/decryption.
-vigenere_key = list(shared_kdf.derive(keyword.encode()))
+key = AESGCM.generate_key(bit_length=256)
+aesgcm = AESGCM(key)
 
-def vigenere(data, mode):
-    output = bytearray()
-    for i, b in enumerate(data):
-        shift = vigenere_key[i % len(vigenere_key)]
-        if mode == "encrypt":
-            output.append((b + shift) % 256)
-        elif mode == "decrypt":
-            output.append((b - shift) % 256)
-    return bytes(output)
+def send_encrypted(sock, aesgcm, text):
+    sock.sendall(aes_encrypt(aesgcm, text) + b"\n")
 
+def aes_encrypt(aesgcm, text):
+    nonce = os.urandom(12)
+    return (nonce + aesgcm.encrypt(nonce, text.encode(), None)).hex().encode()
 
-def encrypt(text):
-    return vigenere(text.encode("utf-8"), "encrypt").hex().encode()
-
-
-def decrypt(line):
-    return vigenere(bytes.fromhex(line.decode()), "decrypt").decode()
-
-
-def send_encrypted(sock, text):
-    sock.sendall(encrypt(text) + b"\n")
+def aes_decrypt(aesgcm, line):
+    data = bytes.fromhex(line.decode())
+    return aesgcm.decrypt(data[:12], data[12:], None).decode()
 
 # Wait for incoming data from server
 def receive(socket, signal, username_input):
@@ -55,7 +33,11 @@ def receive(socket, signal, username_input):
             buffer += data
             while b"\n" in buffer:
                 line, buffer = buffer.split(b"\n", 1)
-                message = decrypt(line)
+                try:
+                    message = aes_decrypt(aesgcm, line)
+                except (InvalidTag, ValueError):
+                    # Tampered or malformed message: drop it instead of disconnecting
+                    message = "[Rejected a message that failed the integrity check]"
 
                 # Pretty terminal magic.
                 sys.stdout.write("\r\033[K")
@@ -90,12 +72,40 @@ except:
     print("Could not make a connection to the server")
     input("Press enter to quit")
     sys.exit(0)
+    
+# One-time key exchange over UDP - sent in cleartext.
+try:
+    local_ip, local_port = sock.getsockname()
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.bind((local_ip, local_port))
+    udp_sock.sendto(key, (host, port))
+    udp_sock.close()
+
+    # The server confirms with "KEY_OK" encrypted with the new key.
+    # Decrypting it proves both sides now share the same key.
+    sock.settimeout(5)
+    key_buffer = b""
+    while b"\n" not in key_buffer:
+        chunk = sock.recv(1024)
+        if not chunk:
+            raise ConnectionError("server closed the connection")
+        key_buffer += chunk
+    sock.settimeout(None)
+
+    key_line, _ = key_buffer.split(b"\n", 1)
+    if aes_decrypt(aesgcm, key_line) != "KEY_OK":
+        raise ValueError("unexpected reply from server")
+    print("Key exchange successful.")
+except Exception as e:
+    print(f"Key exchange failed: {e!r}")
+    sock.close()
+    sys.exit(0)
 
 # Send authentication data to server (option, username, password)
 try:
-    send_encrypted(sock, option)
-    send_encrypted(sock, username_input)
-    send_encrypted(sock, password_input)
+    send_encrypted(sock, aesgcm, option)
+    send_encrypted(sock, aesgcm, username_input)
+    send_encrypted(sock, aesgcm, password_input)
 
     # Wait for server authentication response
     response_buffer = b""
@@ -106,7 +116,7 @@ try:
         response_buffer += chunk
 
     response_line, _ = response_buffer.split(b"\n", 1)
-    response_msg = decrypt(response_line)
+    response_msg = aes_decrypt(aesgcm, response_line)
     print("Server response:", response_msg)
 
     if "successful" not in response_msg.lower():
@@ -137,7 +147,7 @@ while True:
         break
     message = message.strip() # Remove leaning and trailing whitespaces + \n
     if message:
-        send_encrypted(sock, message)
+        send_encrypted(sock, aesgcm, message)
 
     # Re-print the prompt on the new line after you hit enter
     sys.stdout.write(f"{username_input}: ")
